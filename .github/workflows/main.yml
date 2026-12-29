@@ -1,0 +1,71 @@
+name: build-apk
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  quest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GODOT: Godot_v4.8-stable
+      BASE: https://github.com/godotengine/godot/releases/download/4.8-stable
+      VENDORS: https://github.com/GodotVR/godot_openxr_vendors/releases/download/5.2.1-stable/godotopenxrvendorsaddon.zip
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Find the project (unzips an uploaded zip)
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          zip=$(ls -t ./*.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$zip" ]; then
+            unzip -oq "$zip" -d "$RUNNER_TEMP/src"
+          else
+            cp -r . "$RUNNER_TEMP/src"
+          fi
+          found=$(find "$RUNNER_TEMP/src" -name project.godot | head -n 1)
+          if [ -z "$found" ]; then
+            echo "::error::No project.godot found. Upload vrfps.zip to the repo."
+            exit 1
+          fi
+          echo "PROJECT=$(dirname "$found")" >> "$GITHUB_ENV"
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" "platform-tools" "platforms;android-36" "build-tools;36.1.0" "ndk;29.0.14206865"
+
+      - name: Install Godot, templates and the OpenXR plugin
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o godot.zip "$BASE/${GODOT}_linux.x86_64.zip"
+          curl -fsSL -o templates.tpz "$BASE/${GODOT}_export_templates.tpz"
+          curl -fsSL -o vendors.zip "$VENDORS"
+          unzip -oq godot.zip
+          dest="$HOME/.local/share/godot/export_templates/4.8.stable"
+          mkdir -p "$dest"
+          unzip -oqj templates.tpz 'templates/android_*' templates/version.txt -d "$dest"
+          unzip -oq vendors.zip -d vendors
+          mkdir -p "$PROJECT/addons"
+          cp -r vendors/asset/addons/godotopenxrvendors "$PROJECT/addons/"
+          # Quest needs ASTC textures.
+          if ! grep -q import_etc2_astc "$PROJECT/project.godot"; then
+            printf '\n[rendering]\ntextures/vram_compression/import_etc2_astc=true\n' >> "$PROJECT/project.godot"
+          fi
+
+      - name: Test
+        run: |
+          godot="$RUNNER_TEMP/${GODOT}_linux.x86_64"
+          "$godot" --headless --path "$PROJECT" --import
+          "$godot" --headless --path "$PROJECT" -s res://tests/test.gd | tee "$RUNNER_TEMP/test.log"
+          grep -q '^FAILURES: 0' "$RUNNER_TEMP/test.log"
+
+      - name: Export APK
+        run: |
